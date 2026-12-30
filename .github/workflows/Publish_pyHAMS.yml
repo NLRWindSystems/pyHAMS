@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-13, macos-14, macos-15]
+        # macos-15 is Arm and macos-15-intel is Intel. Their wheels also install on macOS 26.
+        os: [ubuntu-latest, windows-latest, macos-15, macos-15-intel]
 
     steps:
       - name: Set up QEMU
@@ -24,6 +25,10 @@ jobs:
       - name: Setup GNU Fortran
         if: false == contains( matrix.os, 'windows')
         uses: fortran-lang/setup-fortran@v1
+        with:
+          compiler: gcc
+          # Homebrew has no GCC 16 for Intel Macs
+          version: ${{ contains(matrix.os, 'intel') && '15' || 'latest' }}
 
       - name: Install compiler
         if: false == contains( matrix.os, 'windows')
@@ -50,22 +55,6 @@ jobs:
         env:
           CC: ${{ steps.install_cc.outputs.cc }}
           CXX: ${{ steps.install_cc.outputs.cxx }}
-
-      - name: Build wheels mac-13
-        if: contains( matrix.os, 'macos-13')
-        uses: pypa/cibuildwheel@v3.1.4
-        env:
-          CC: ${{ steps.install_cc.outputs.cc }}
-          CXX: ${{ steps.install_cc.outputs.cxx }}
-          CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET="13.0"
-
-      - name: Build wheels mac-14
-        if: contains( matrix.os, 'macos-14')
-        uses: pypa/cibuildwheel@v3.1.4
-        env:
-          CC: ${{ steps.install_cc.outputs.cc }}
-          CXX: ${{ steps.install_cc.outputs.cxx }}
-          CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET="14.0"
 
       - name: Build wheels mac-15
         if: contains( matrix.os, 'macos-15')
