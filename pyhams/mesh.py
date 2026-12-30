@@ -207,23 +207,23 @@ class Body:
         exactly at the joints.  Ends should reach well into the member they join: a flat end that only touches a round one leaves a gap.
         Without it, each member is meshed as if it were alone; then they must not overlap.
 
-    After a change of the members with `Member.set`, the corners move with the design as long as no point of a joint moves more than `tolerance` (m) from
-    where the panels were cut; then they are cut anew.  The derivatives are for panels that are not cut anew.
+    tolerance : float
+        corners closer (m) to the surface of another member count as lying on it.  So two faces at the same level stay that way in a small change of the design,
+        and there are no very thin panels
+
+    After a change of the members with `Member.set` the panels are cut anew.  The derivatives leave out that this can change their number.
     """
 
-    def __init__(self, members, union=False, tolerance=0.01):
+    def __init__(self, members, union=False, tolerance=0.005):
         self.members, self.union, self.tolerance = list(members), union, tolerance
-        if union:
-            self._cut()
+        self._design = None
 
     # The points are first all corners of all members, then all of their nodes, then the points made by cutting.
     def _start(self):
         return np.concatenate([m.vertices.reshape(-1, 3) for m in self.members] + [m.nodes.reshape(-1, 3) for m in self.members])
 
     def _cut(self):
-        points = self._start()
-        self._reference = points.copy()
-        points = list(points)
+        points = list(self._start())
         self._cuts = []  # (corner a, corner b, plane): the new point is where the line from a to b meets the plane
         corner = np.cumsum([0] + [4 * len(m.vertices) for m in self.members])
         node = corner[-1] + np.cumsum([0] + [m.nodes.shape[0] * m.nodes.shape[1] for m in self.members])
@@ -242,7 +242,7 @@ class Body:
                 pieces = [polygon]
                 x = np.array([points[a] for a in polygon])
                 for o, planes, normals, low, high in solids:
-                    if o != i and np.all(x.min(0) < high + 1e-6) and np.all(x.max(0) > low - 1e-6):
+                    if o != i and np.all(x.min(0) < high + self.tolerance) and np.all(x.max(0) > low - self.tolerance):
                         pieces = [q for p in pieces for q in self._outside(points, p, planes, normals, o < i)]
                 area = _area(points, polygon)
                 for p in pieces:
@@ -257,24 +257,23 @@ class Body:
 
     def _outside(self, points, polygon, planes, normals, second):
         """Convex parts of a convex polygon outside of a convex solid.  If they share a surface, that of the first member stays."""
-        out, inside, made, normal = [], polygon, len(self._cuts), None
+        out, inside, made, eps = [], polygon, len(self._cuts), self.tolerance
         for plane, (n, origin) in zip(planes, normals):
             d = np.array([(points[a] - origin) @ n for a in inside])
-            if np.all(np.abs(d) < 1e-6):
-                normal = _normal(points, polygon)
-                if normal @ n > 0 and not second:
+            if np.all(np.abs(d) < eps):
+                if _normal(points, polygon) @ n > 0 and not second:
                     out.append(inside)
                     break
                 continue
-            if np.all(d < 1e-6):
+            if np.all(d < eps):
                 continue
-            if np.all(d > -1e-6):
+            if np.all(d > -eps):
                 out.append(inside)
                 break
             sides = ([], [])  # in and out
             for k, a in enumerate(inside):
                 b, da, db = inside[k - 1], d[k], d[k - 1]
-                if (da > 1e-6 and db < -1e-6) or (da < -1e-6 and db > 1e-6):
+                if (da >= eps and db <= -eps) or (da <= -eps and db >= eps):
                     a0, b0 = min(a, b), max(a, b)
                     key = (a0, b0, plane)
                     if key not in self._cuts[made:]:
@@ -283,9 +282,9 @@ class Body:
                     new = len(points) - len(self._cuts) + self._cuts.index(key, made)
                     sides[0].append(new)
                     sides[1].append(new)
-                if da < 1e-6:
+                if da < eps:
                     sides[0].append(a)
-                if da > -1e-6:
+                if da > -eps:
                     sides[1].append(a)
             out.append(sides[1])
             inside = sides[0]
@@ -297,11 +296,11 @@ class Body:
         return [polygon]
 
     def _points(self):
-        points = self._start()
-        moved = np.abs(points - self._reference).max()
-        if moved > self.tolerance:
+        design = np.concatenate([np.concatenate([m.ends.ravel(), m.size.ravel()]) for m in self.members])
+        if self._design is None or not np.array_equal(design, self._design):
             self._cut()
-            points = self._start()
+            self._design = design
+        points = self._start()
         n = len(points)
         points = np.concatenate([points, np.zeros((len(self._cuts), 3))])
         for i, key in enumerate(self._cuts):
@@ -311,13 +310,17 @@ class Body:
     @property
     def vertices(self):
         if self.union:
-            return self._points()[self._panels]
+            points = self._points()  # sets the panels
+            return points[self._panels]
         return np.concatenate([m.vertices for m in self.members])
 
     @property
     def lid(self):
         """Which panels cover the water plane."""
-        return self._lid if self.union else np.concatenate([m.lid for m in self.members])
+        if self.union:
+            self._points()
+            return self._lid
+        return np.concatenate([m.lid for m in self.members])
 
     def reverse(self, vertices):
         """For each member the result of `Member.reverse`."""
@@ -328,6 +331,8 @@ class Body:
         lead = w.shape[:-3]
         w = w.reshape((-1,) + w.shape[-3:])
         points = self._points()
+        if w.shape[1] != len(self._panels):
+            raise ValueError("the weights are for another number of panels: the members have changed")
         bar = np.zeros((len(points), len(w), 3))
         np.add.at(bar, self._panels, np.moveaxis(w, 0, 2))
         n = len(points) - len(self._cuts)

@@ -127,7 +127,9 @@ def test_derivatives_of_union():
         f.append(np.sum(w * b.vertices, (1, 2, 3)))
     total = sum(np.sum(ge * de, (1, 2)) + np.sum(gs * ds, tuple(range(1, gs.ndim))) for (ge, gs), (de, ds) in zip(g, change))
     np.testing.assert_allclose(total, (f[1] - f[0]) / 2e-5, rtol=1e-6)
-    count = len(b.vertices)
-    b.members[2].set(size=np.array([[6.0, 9.0]] * 2))  # cut anew
-    assert len(b.vertices) != count
+    # the mesh depends on the design only, not on what came before
+    b.members[2].set(size=np.array([[6.0, 9.0]] * 2))
     assert Solver(b.vertices, lid=b.lid).volume > 0
+    for m, (e, s) in zip(b.members, start):
+        m.set(e, s)
+    np.testing.assert_array_equal(b.vertices, Body(b.members, union=True).vertices)
