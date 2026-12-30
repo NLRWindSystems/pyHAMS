@@ -25,6 +25,10 @@ jobs:
       - name: Setup GNU Fortran
         if: false == contains( matrix.os, 'windows')
         uses: fortran-lang/setup-fortran@v1
+        with:
+          compiler: gcc
+          # Homebrew has no GCC 16 for Intel Macs
+          version: ${{ contains(matrix.os, 'intel') && '15' || 'latest' }}
 
       - name: Install compiler
         if: false == contains( matrix.os, 'windows')
