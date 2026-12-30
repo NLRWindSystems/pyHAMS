@@ -15,10 +15,13 @@ so what is left to tabulate is smooth:
 
 Every table has for its last axis f, f_R / R, f_Z, f_RZ / R, f_ZZ.
 """
+from functools import lru_cache
+
 import numpy as np
 from scipy import special as sp
 
 NODES = 300
+GAUSS = np.polynomial.legendre.leggauss(NODES)
 
 
 def wave_number(K, h):
@@ -44,7 +47,7 @@ def _stack(R, f, k, up, down, axis_J0, axis_J1):
 
 def _integral(R, Z, K, h, near):
     """The integral for A, or for B near when `near`."""
-    x, w = np.polynomial.legendre.leggauss(NODES)
+    x, w = GAUSS
     end = 45 / h
     k0 = wave_number(K, h)
     if np.isinf(K) or K > 1.5 * end:  # the poles cancel to rounding
@@ -119,12 +122,24 @@ def _point(R, Z):
     return np.stack([i, -i3, -Z * i3, 3 * Z * i3 * i * i, 3 * Z * Z * i3 * i * i - i3], -1)
 
 
+def grid_tables(K, h, reach, draft, derivative=False):
+    """See `Grid.pack`.  Bodies of almost the same size share their tables, so optimizations and derivatives rarely need new ones."""
+    # sizes in steps of 2^(1/4)
+    return _grid_tables(float(K), float(h), *(float(2 ** (np.ceil(4 * np.log2(max(x, 1e-6 * h)) + 1e-9) / 4)) for x in (reach, draft)), bool(derivative))
+
+
+@lru_cache(maxsize=128)
+def _grid_tables(K, h, reach, draft, derivative):
+    arrays, numbers = Grid(K, h, reach, draft).pack(K, derivative)
+    for x in arrays:
+        x.flags.writeable = False
+    return tuple(arrays), tuple(numbers)
+
+
 class Grid:
     """Tables for one frequency: A for all R, B near for R < limit and B far beyond (None if not needed)."""
 
     def __init__(self, K, h, reach, draft):
-        # sizes in steps of 2^(1/4), so that small changes of the body do not change the tables
-        reach, draft = (2 ** (np.ceil(4 * np.log2(max(x, 1e-6 * h)) + 1e-9) / 4) for x in (reach, draft))
         self.h, self.draft = h, min(draft, h)
         draft = self.draft
         smooth = K * h > 12  # what remains has no visible waves

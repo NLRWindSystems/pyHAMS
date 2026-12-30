@@ -22,7 +22,7 @@ import numpy as np
 from scipy.linalg import lu_factor, lu_solve
 
 from . import _core
-from .depth import Grid, wave_number
+from .depth import grid_tables, wave_number
 from .tables import FAR, NEAR, STEP, STEP_C, STEP_D, bessel_table, wave_tables
 
 # odd (1) or even (0) about x = 0 and y = 0: surge, sway, heave, roll, pitch, yaw
@@ -173,10 +173,10 @@ class Solver:
         name = ("deep" if np.isinf(self.depth) else "finite") + ("_reverse" if reverse else "")
         tables = self._tables(K)
         if np.isfinite(self.depth):
-            grids, numbers = Grid(K, self.depth, self.reach, -self.vertices[..., 2].min()).pack(K, reverse and np.isfinite(K))
+            grids, numbers = grid_tables(K, self.depth, self.reach, -self.vertices[..., 2].min(), reverse and np.isfinite(K))
             if reverse and np.isinf(K):
                 grids = [np.concatenate([x, np.zeros(x.shape[:2] + (3,))], -1) for x in grids]
-            tables += (*grids, numbers)
+            tables += (*grids, list(numbers))
         return getattr(self.mesh, name)(K, *tables, *(weights or ()), self.threads)
 
     def _matrices(self, omega):
@@ -276,7 +276,9 @@ class Solver:
     def _reverse(self, sol, a_bar, b_bar, x_bar, s_bar, r_bar):
         F, n, m = len(a_bar), len(self.c), self.classes
         velocity = self.a / self.area[:, None]
-        rankine = [np.zeros((F, len(self.levels) + 1, m, n, n)) for _ in range(2)]
+        # The weights of S and D are products of a few columns: lam (n, functions, k) times those of the sources (n, k).  Those of 1/r are for all frequencies
+        # at once: {frequency is infinite: [class: (lam, sources of S, sources of D)]}
+        rankine = {False: [[] for _ in range(m)], True: [[] for _ in range(m)]}
         vertices, d_omega = np.zeros((F, n, 4, 3)), np.zeros((F, len(sol.omega)))
         va, cb, Nb = np.zeros((F, n, 6)), np.zeros((F, n, 3)), np.zeros((F, n, 3))  # adjoints of velocity * area, c and N
         vb = np.zeros((F, n, 6))
@@ -293,7 +295,8 @@ class Solver:
                 slope = (self._far(w + step) - self._far(w - step)) / (2 * step * factor)
                 d_omega[:, i] += np.real(np.sum(s_bar[:, i] * sol.scattering[i], (1, 2)) * slope + np.sum(r_bar[:, i] * sol.radiation[i], (1, 2)) * (slope + 2 / w))
             W = a_bar[:, i] - (0 if limit else 1j * w * b_bar[:, i])
-            wS, wD = (np.zeros((F, m, n, n), float if limit else complex) for _ in range(2))
+            waving = not limit or (np.isinf(w) and np.isfinite(self.depth))
+            wS, wD = (np.zeros((F, m, n, n) if waving else 0, complex) for _ in range(2))
             for c, modes in enumerate(self.modes):
                 if not modes and not far:
                     continue
@@ -328,15 +331,15 @@ class Solver:
                     motion, potential = np.concatenate((motion, -inflow), 1), np.concatenate((phi, scattered), 1)
                 k = psi.shape[2]
                 lam = lu_solve(lu, np.moveaxis(psi, 0, 1).reshape(n, F * k), check_finite=False).reshape(n, F, k)
+                # the columns of the lid in D are K S
+                of_D = potential * self.body
+                of_S = -motion if limit else -motion + K * (potential - of_D)
+                rankine[bool(np.isinf(w))][c].append((lam, of_S, of_D))
                 for f in range(F):
-                    wS[f, c] = -lam[:, f] @ motion.T
-                    wD[f, c] = lam[:, f] @ potential.T
-                    # the columns of the lid are K S
-                    lid = wD[f, c][:, self.lid]
-                    wD[f, c][:, self.lid] = 0
+                    if waving:
+                        wS[f, c], wD[f, c] = lam[:, f] @ of_S.T, lam[:, f] @ of_D.T
                     if not limit:
-                        wS[f, c][:, self.lid] += K * lid
-                        d_omega[f, i] += 2 * w / self.g * np.sum(lid * S[:, self.lid]).real
+                        d_omega[f, i] += 2 * w / self.g * np.sum((S[:, self.lid].T @ lam[:, f]) * potential[self.lid]).real
                     back = S.T @ lam[:, f]
                     vb[f][:, modes] -= np.real(back[:, :len(modes)])
                     if far:  # the inflow is the flux of the wave over the area
@@ -345,14 +348,27 @@ class Solver:
                         x += self.body * more[f]
                         for h, b in enumerate(sol.headings):
                             self._incident_reverse(K, b, c, np.zeros((1, n)), x[None, :, h], cb[f:f + 1], Nb[f:f + 1], d_omega[f:f + 1, i], 2 * w / self.g)
-            for total, x in zip(rankine, (wS, wD)):
-                total += self._signs(w)[:, None, None, None] * x.real[:, None]
-            if not limit or (np.isinf(w) and np.isfinite(self.depth)):
-                dv, dK = self._wave(K, (wS.astype(complex), wD.astype(complex)))
+            if waving:
+                dv, dK = self._wave(K, (wS, wD))
                 vertices += dv
                 if not limit:
                     d_omega[:, i] += dK * 2 * w / self.g
-        vertices += self.mesh.rankine_reverse(self.levels, *rankine, self.threads)
+        total = [np.zeros((F, len(self.levels) + 1, m, n, n)) for _ in range(2)]
+        split = lambda x: np.concatenate((x.real, x.imag), -1)
+        for infinite, classes in rankine.items():
+            signs = self._signs(np.inf if infinite else 1.0)
+            for c, parts in enumerate(classes):
+                if not parts:
+                    continue
+                left = split(np.concatenate([x[0] for x in parts], -1))
+                for out, k in zip(total, (1, 2)):
+                    right = np.concatenate([x[k] for x in parts], -1)
+                    right = np.concatenate((right.real, -right.imag), -1).T
+                    for f in range(F):
+                        x = left[:, f] @ right
+                        for level, sign in enumerate(signs):
+                            out[f, level, c] += sign * x
+        vertices += self.mesh.rankine_reverse(self.levels, *total, self.threads)
         # velocity = a / area, a = (N, (c - center) x N)
         Nb += area_bar[..., None] * self.N / self.area[:, None]
         va += vb / self.area[:, None]
