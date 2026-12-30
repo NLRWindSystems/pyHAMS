@@ -213,7 +213,7 @@ def write_control_file(projectDir=None, waterDepth=50.0, incFLim=1, iFType=3, oF
     projectDir: str
         main HAMS project directory - ControlFile.in will be written in ./Input/
     waterDepth : float
-        water depth (m)
+        water depth (m), or np.inf
     incFLim: int
         include 0 and infinite frequency limits
             0: do not include
@@ -278,7 +278,7 @@ def write_control_file(projectDir=None, waterDepth=50.0, incFLim=1, iFType=3, oF
 
     f = open(osp.join(projectDir, oFileName), 'w')
     f.write('   --------------HAMS Control file---------------\n\n')
-    f.write(f'   Waterdepth  {-waterDepth}D0\n\n')             # note: HAMS expects the depth to be given as negative
+    f.write(f'   Waterdepth  {-1.0 if np.isinf(waterDepth) else float(waterDepth)}D0\n\n')  # HAMS takes a negative depth for infinitely deep water
     f.write('   #Start Definition of Wave Frequencies\n')
     f.write(f'    0_inf_frequency_limits  {incFLim}\n')
     f.write(f'    Input_frequency_type    {iFType}\n')

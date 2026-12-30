@@ -1,4 +1,6 @@
 import os
+import shutil
+import tempfile
 import unittest
 import numpy as np
 import numpy.testing as npt
@@ -92,6 +94,30 @@ class CertTest(unittest.TestCase):
         #npt.assert_array_almost_equal(truth1, actual1, 3)
         
         #npt.assert_array_almost_equal(truth3, actual3)
+
+    def test_water_depth(self):
+        # Long waves in shallow water push a small body with rho * acceleration * (volume + added volume),
+        # where the acceleration is g * k per unit amplitude, and k is about twice the value for deep water here
+        depth, w, g, volume = 10.0, 0.5, 9.80665, 1.565
+        k = w**2/g
+        for _ in range(200):
+            k = 0.5*(k + w**2/g/np.tanh(k*depth))
+
+        with tempfile.TemporaryDirectory() as mypath:
+            shutil.copytree(os.path.join('Cylinder', 'Input'), os.path.join(mypath, 'Input'))
+            pyhams.create_hams_dirs(baseDir=mypath)
+            pyhams.write_hydrostatic_file(projectDir=mypath)
+            # for the last frequency k*depth is 1000, and cosh(k*depth) overflows
+            pyhams.write_control_file(projectDir=mypath, waterDepth=depth, incFLim=0, iFType=3, oFType=3,
+                                      numFreqs=3, freqList=[w, 19.8, 31.3], numHeadings=1, headingList=[0.0],
+                                      irr=0, numThreads=2)
+            pyhams.run_hams(mypath)
+            path = os.path.join(mypath, 'Output', 'Wamit_format', 'Buoy')
+            A, B, _ = pyhams.read_wamit1(path+'.1')
+            X = pyhams.read_wamit3(path+'.3')[0]
+
+        self.assertTrue(np.all(np.isfinite(A)) and np.all(np.isfinite(B)) and np.all(np.isfinite(X)))
+        npt.assert_allclose(X[0,0,0], k*(volume + A[0,0,0]), rtol=0.03)
 
 
 if __name__ == '__main__':

@@ -41,6 +41,13 @@ CONTAINS
       IMPLICIT  NONE
 !        
       INTEGER,INTENT(IN):: KK
+      REAL*8:: VH
+      REAL*8,SAVE:: H0
+
+!       Waves much shorter than the depth do not feel the seabed. Use the formulas for deep water for
+!       them (H<0): those for finite depth lose accuracy and overflow for large wave number times depth.
+        IF (KK.EQ.1) H0=H
+        H=H0
 
         IF (SYBO.EQ.1) THEN
           IF (KK.EQ.1) THEN
@@ -71,6 +78,13 @@ CONTAINS
         ENDIF
         
         INFR=WVNB(KK)
+        IF (H0.GT.0.D0) THEN
+          VH=WVNB(KK)
+          IF (INFT.EQ.3) VH=WVNB(KK)**2/G
+          IF (INFT.EQ.4) VH=(2.D0*PI/WVNB(KK))**2/G
+          IF (INFT.EQ.5) VH=2.D0*PI/WVNB(KK)
+          IF (VH*H0.GT.5.D0) H=-1.D0
+        ENDIF
         IF (INFT .EQ. 1)  THEN
             V=WVNB(KK)
           IF (H .LE. 0.0D0) THEN
