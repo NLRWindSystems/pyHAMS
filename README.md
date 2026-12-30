@@ -43,7 +43,9 @@ for d_ends, d_size in body.reverse(d_panels):
     ...
 ```
 
-Members are closed at both ends and meshed one by one. Where they join, the covered part of the surface is not removed.
+Members are closed at both ends and meshed one by one. `Body(members, union=True)` removes what lies inside of other members and cuts the panels
+exactly along the joints, also with derivatives. Let the ends of a member reach into the ones it joins: an end that only touches a column leaves a gap,
+which for the VolturnUS-S changes the heave force by up to a factor of two.
 
 Panels of a lid on the water plane inside the body, marked with `lid`, remove the irregular frequencies.
 
@@ -57,6 +59,20 @@ Only the files in WAMIT format are written, without pressures and motions (`.4`,
 its results are therefore for deep water, whatever `waterDepth` was given. The difference is large when the depth is less than
 about a third of the wavelength. For the cylinder in `test/`, with a radius of 1 m in 10 m of water, the force in surge at
 0.5 rad/s was half of the correct one.
+
+## Conventions
+
+| | pyHAMS 2 | Capytaine | WAMIT, and files `.1`, `.3` |
+|---|---|---|---|
+| time | exp(-i w t) | same | exp(+i w t): excitation is the conjugate |
+| wave of unit amplitude | -i g/w exp(k z + i k x), crest at the origin at t = 0 | same | minus the conjugate |
+| normal | into the water | same | into the body |
+| Green function | 1/r + ... | -1/(4 pi) (1/r + ...) | 1/r + ... |
+| radiation potential | for unit velocity | for unit motion, -i w times it | |
+| angles | radians | radians | degrees |
+
+The tests compare added mass, damping and the complex excitation with Capytaine 3.1 on the same panels (differences below 1%) and with the WAMIT results of
+the IEA 15 MW reference turbine on the VolturnUS-S. With panels of 3 m added mass is within 4% of WAMIT, with 2 m within 2%, and the forces in surge, heave and pitch mostly within 1% and 1 degree.
 
 ## Theory
 

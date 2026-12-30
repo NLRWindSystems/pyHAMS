@@ -138,11 +138,49 @@ class Member:
         self.vertices = self._corners(ends, size)
         self.ends, self.size = ends, size
 
-    def reverse(self, vertices):
-        """Derivatives with respect to `ends` and `size` of a function with derivatives (..., n, 4, 3) by the vertices."""
+    @property
+    def nodes(self):
+        """Points of the polygons around the member at its stations (position, around, 3), up to the water surface."""
+        return self._nodes(self.ends, self.size)[0]
+
+    def solids(self):
+        """Convex parts of the member, each a list of planes.  A plane is three of the `nodes`, as indices, such that their normal points outward."""
+        p = self.nodes
+        count, around = p.shape[:2]
+        length = np.linalg.norm(self.ends[1] - self.ends[0])
+        at = lambda k, i: k * around + i % around
+        points = p.reshape(-1, 3)
+        out = []
+        for k in range(1, count - 1 if self._cut is None else count):
+            if k + 1 >= count or (self._cut is None and k + 1 == count - 1):
+                break
+            low, high = p[k], p[k + 1]
+            if np.linalg.norm(high.mean(0) - low.mean(0)) < 1e-9 * length:
+                continue  # a step of the size
+            middle = 0.5 * (low.mean(0) + high.mean(0))
+            planes, normals = [], []
+            j = around // 3
+            candidates = [(at(k, i), at(k, i + 1), at(k + 1, i)) for i in range(around)] + [(at(k, 0), at(k, j), at(k, 2 * j))]
+            if self._cut is None or k + 1 < count - 1:
+                candidates.append((at(k + 1, 0), at(k + 1, j), at(k + 1, 2 * j)))
+            for a, b, c in candidates:
+                n = np.cross(points[b] - points[a], points[c] - points[a])
+                n = n / np.linalg.norm(n)
+                if n @ (points[a] - middle) < 0:
+                    b, c, n = c, b, -n
+                if all(n @ m < 1 - 1e-9 for m in normals):  # the sides of a rectangle have several points
+                    planes.append((a, b, c))
+                    normals.append(n)
+            out.append(planes)
+        return out
+
+    def reverse(self, vertices, nodes=None):
+        """Derivatives with respect to `ends` and `size` of a function with derivatives (..., n, 4, 3) by the vertices, and optionally by the `nodes`."""
         w = np.asarray(vertices)
         lead = w.shape[:-3]
         w = w.reshape(-1, self.vertices.size)
+        if nodes is not None:
+            w = np.concatenate([w, np.reshape(nodes, (len(w), -1))], 1)
         out = []
         for name in ("ends", "size"):
             x = getattr(self, name)
@@ -150,27 +188,189 @@ class Member:
             for i in range(x.size):
                 y = {"ends": self.ends.astype(complex), "size": self.size.astype(complex)}
                 y[name].flat[i] += 1e-30j
-                g[:, i] = w @ self._corners(**y).imag.ravel() / 1e-30
+                moved = self._corners(**y).imag.ravel()
+                if nodes is not None:
+                    moved = np.concatenate([moved, self._nodes(**y)[0].imag.ravel()])
+                g[:, i] = w @ moved / 1e-30
             out.append(g.reshape(lead + x.shape))
         return tuple(out)
 
 
 class Body:
-    """Several members together.  They may touch but should not overlap: each is meshed as if it were alone."""
+    """Several members together.
 
-    def __init__(self, members):
-        self.members = list(members)
+    Parameters
+    ----------
+    members : list of Member
+    union : bool
+        remove the surface of each member that lies inside of another one, so that the mesh is the surface of all of them together.  Panels are cut
+        exactly at the joints.  Ends should reach well into the member they join: a flat end that only touches a round one leaves a gap.
+        Without it, each member is meshed as if it were alone; then they must not overlap.
+
+    After a change of the members with `Member.set`, the corners move with the design as long as no point of a joint moves more than `tolerance` (m) from
+    where the panels were cut; then they are cut anew.  The derivatives are for panels that are not cut anew.
+    """
+
+    def __init__(self, members, union=False, tolerance=0.01):
+        self.members, self.union, self.tolerance = list(members), union, tolerance
+        if union:
+            self._cut()
+
+    # The points are first all corners of all members, then all of their nodes, then the points made by cutting.
+    def _start(self):
+        return np.concatenate([m.vertices.reshape(-1, 3) for m in self.members] + [m.nodes.reshape(-1, 3) for m in self.members])
+
+    def _cut(self):
+        points = self._start()
+        self._reference = points.copy()
+        points = list(points)
+        self._cuts = []  # (corner a, corner b, plane): the new point is where the line from a to b meets the plane
+        corner = np.cumsum([0] + [4 * len(m.vertices) for m in self.members])
+        node = corner[-1] + np.cumsum([0] + [m.nodes.shape[0] * m.nodes.shape[1] for m in self.members])
+        solids = []
+        for i, m in enumerate(self.members):
+            for planes in m.solids():
+                planes = [tuple(int(node[i] + k) for k in p) for p in planes]
+                used = np.array([points[k] for p in planes for k in p])
+                solids.append((i, planes, [_plane(*(points[k] for k in p)) for p in planes], used.min(0), used.max(0)))
+        panels, lid = [], []
+        for i, m in enumerate(self.members):
+            for j in range(len(m.vertices)):
+                first = int(corner[i]) + 4 * j
+                polygon = [first + k for k in range(4)]
+                polygon = [a for k, a in enumerate(polygon) if np.linalg.norm(points[a] - points[polygon[k - 1]]) > 1e-9]
+                pieces = [polygon]
+                x = np.array([points[a] for a in polygon])
+                for o, planes, normals, low, high in solids:
+                    if o != i and np.all(x.min(0) < high + 1e-6) and np.all(x.max(0) > low - 1e-6):
+                        pieces = [q for p in pieces for q in self._outside(points, p, planes, normals, o < i)]
+                area = _area(points, polygon)
+                for p in pieces:
+                    if _area(points, p) < 1e-6 * area:
+                        continue
+                    for k in range(1, len(p) - 1, 2):  # into quadrilaterals, and at most one triangle
+                        q = [p[0], p[k], p[k + 1], p[min(k + 2, len(p) - 1)]]
+                        if _area(points, q) > 1e-9 * area:
+                            panels.append(q)
+                            lid.append(m.lid[j])
+        self._panels, self._lid = np.array(panels), np.array(lid, bool)
+
+    def _outside(self, points, polygon, planes, normals, second):
+        """Convex parts of a convex polygon outside of a convex solid.  If they share a surface, that of the first member stays."""
+        out, inside, made, normal = [], polygon, len(self._cuts), None
+        for plane, (n, origin) in zip(planes, normals):
+            d = np.array([(points[a] - origin) @ n for a in inside])
+            if np.all(np.abs(d) < 1e-6):
+                normal = _normal(points, polygon)
+                if normal @ n > 0 and not second:
+                    out.append(inside)
+                    break
+                continue
+            if np.all(d < 1e-6):
+                continue
+            if np.all(d > -1e-6):
+                out.append(inside)
+                break
+            sides = ([], [])  # in and out
+            for k, a in enumerate(inside):
+                b, da, db = inside[k - 1], d[k], d[k - 1]
+                if (da > 1e-6 and db < -1e-6) or (da < -1e-6 and db > 1e-6):
+                    a0, b0 = min(a, b), max(a, b)
+                    key = (a0, b0, plane)
+                    if key not in self._cuts[made:]:
+                        self._cuts.append(key)
+                        points.append(_meet(points, *key)[0])
+                    new = len(points) - len(self._cuts) + self._cuts.index(key, made)
+                    sides[0].append(new)
+                    sides[1].append(new)
+                if da < 1e-6:
+                    sides[0].append(a)
+                if da > -1e-6:
+                    sides[1].append(a)
+            out.append(sides[1])
+            inside = sides[0]
+        else:
+            return out
+        # nothing lies inside: keep the polygon in one piece
+        del points[len(points) - (len(self._cuts) - made):]
+        del self._cuts[made:]
+        return [polygon]
+
+    def _points(self):
+        points = self._start()
+        moved = np.abs(points - self._reference).max()
+        if moved > self.tolerance:
+            self._cut()
+            points = self._start()
+        n = len(points)
+        points = np.concatenate([points, np.zeros((len(self._cuts), 3))])
+        for i, key in enumerate(self._cuts):
+            points[n + i] = _meet(points, *key)[0]
+        return points
 
     @property
     def vertices(self):
+        if self.union:
+            return self._points()[self._panels]
         return np.concatenate([m.vertices for m in self.members])
 
     @property
     def lid(self):
         """Which panels cover the water plane."""
-        return np.concatenate([m.lid for m in self.members])
+        return self._lid if self.union else np.concatenate([m.lid for m in self.members])
 
     def reverse(self, vertices):
         """For each member the result of `Member.reverse`."""
-        cuts = np.cumsum([len(m.vertices) for m in self.members])[:-1]
-        return [m.reverse(w) for m, w in zip(self.members, np.split(np.asarray(vertices), cuts, axis=-3))]
+        w = np.asarray(vertices, float)
+        cuts = np.cumsum([len(m.vertices) for m in self.members])
+        if not self.union:
+            return [m.reverse(w) for m, w in zip(self.members, np.split(w, cuts[:-1], axis=-3))]
+        lead = w.shape[:-3]
+        w = w.reshape((-1,) + w.shape[-3:])
+        points = self._points()
+        bar = np.zeros((len(points), len(w), 3))
+        np.add.at(bar, self._panels, np.moveaxis(w, 0, 2))
+        n = len(points) - len(self._cuts)
+        for i in range(len(self._cuts) - 1, -1, -1):
+            g = bar[n + i]
+            a, b, (p, q, r) = self._cuts[i]
+            _, t, normal, da, db = _meet(points, a, b, (p, q, r))
+            along = g @ (points[b] - points[a]) / (da - db) ** 2
+            by_a, by_b = -db * along, da * along  # weights of the distances of a and b from the plane
+            bar[a] += (1 - t) * g + by_a[:, None] * normal
+            bar[b] += t * g + by_b[:, None] * normal
+            by_normal = by_a[:, None] * (points[a] - points[p]) + by_b[:, None] * (points[b] - points[p])
+            u, v = np.cross(points[r] - points[p], by_normal), np.cross(by_normal, points[q] - points[p])
+            bar[q] += u
+            bar[r] += v
+            bar[p] -= u + v + (by_a + by_b)[:, None] * normal
+        out, node = [], 4 * cuts[-1]
+        for m, end in zip(self.members, cuts):
+            count = m.nodes.shape[0] * m.nodes.shape[1]
+            corners = np.moveaxis(bar[4 * (end - len(m.vertices)):4 * end], 1, 0).reshape(lead + m.vertices.shape)
+            out.append(m.reverse(corners, np.moveaxis(bar[node:node + count], 1, 0)))
+            node += count
+        return out
+
+
+def _normal(points, polygon):
+    x = np.array([points[a] for a in polygon])
+    return 0.5 * np.cross(x - x[0], np.roll(x, -1, axis=0) - x[0]).sum(0)
+
+
+def _area(points, polygon):
+    return np.linalg.norm(_normal(points, polygon))
+
+
+def _plane(a, b, c):
+    n = np.cross(b - a, c - a)
+    return n / np.linalg.norm(n), a
+
+
+def _meet(points, a, b, plane):
+    """Where the line from a to b meets a plane, its position on the line, the normal, and the distances of a and b times its length."""
+    p, q, r = (points[k] for k in plane)
+    n = np.cross(q - p, r - p)
+    da, db = (points[a] - p) @ n, (points[b] - p) @ n
+    t = da / (da - db)
+    return points[a] + t * (points[b] - points[a]), t, n, da, db

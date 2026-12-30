@@ -1,8 +1,11 @@
+import json
+import os
+
 import numpy as np
 import pytest
 from meshes import cylinder, hemisphere
 
-from pyhams import Solver
+from pyhams import Body, Member, Solver
 
 UNIT = dict(rho=1.0, g=1.0)
 
@@ -113,3 +116,42 @@ def test_wrong_input():
         Solver(v, True, True, center=(1, 0, 0))
     with pytest.raises(ValueError, match="no limit"):
         Solver(v, depth=5).solve(0.0)
+
+
+@pytest.mark.parametrize("depth", ["deep", "30"])
+def test_against_capytaine(depth):
+    """Signs, phases and the center of rotation, on the same panels: no symmetry, center away from the origin, waves in odd directions.
+
+    The conventions of both are the same: motion exp(-i w t), normal into the water, wave potential -i g / w exp(k z + i k x)."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "capytaine.json")) as f:
+        data = json.load(f)
+    b = Body([Member([[-9, 4, -12], [-9, 4, 5]], [7.0, 7.0], panel=2.5), Member([[11, -3, -8], [11, -3, 5]], [4.0, 4.0], panel=2.5),
+              Member([[-4, 2, -9], [8, -2, -6]], [[2.0, 3.0]] * 2, panel=2.5)])
+    r = Solver(b.vertices, center=(3, -2, -5), depth=np.inf if depth == "deep" else 30.0, rho=1025.0, g=9.81).solve(data["omega"], data["headings"])
+    d = data[depth]
+    for name in ("added_mass", "damping"):
+        x = np.reshape(d[name], (-1, 6, 6))
+        size = np.sqrt(np.einsum("wii->wi", x))
+        assert np.all(abs(getattr(r, name) - x) < 5e-3 * size[:, :, None] * size[:, None, :])
+    x = (np.array(d["real"]) + 1j * np.array(d["imag"])).reshape(r.excitation.shape)
+    assert np.all(abs(r.excitation - x) < 1e-2 * abs(x).max(1, keepdims=True))
+
+
+def test_against_wamit():
+    """VolturnUS-S: the WAMIT results of the reference turbine IEA-15-240-RWT, for periods of 12.57 and 7.39 s and waves at 30 deg."""
+    added = np.array([[13364.2, 13364.2, 28933.9, 12936800, 12936110, 27512880], [13625.6, 13625.7, 22789.1, 10711700, 10711130, 27874660]])
+    damping = np.array([[1486.42, 1486.40, 2430.51, 255302, 255310, 88573.2], [4221.96, 4221.96, 2272.28, 1830032, 1829906, 12041310]])
+    force = np.array([[41.1641 + 411.602j, -30.6886 + 246.571j, -435.938 + 43.4185j, -1591.73 + 3111.14j, -1236.02 - 5165.94j, 6.37844 + 3734.84j],
+                      [2.81925 + 48.8104j, -105.714 + 62.0745j, -229.032 + 18.7113j, 6721.75 + 3414.06j, -1109.33 - 7993.23j, 6006.48 + 24668.4j]])
+    radius, members = 51.75, [Member([[0, 0, -20], [0, 0, 15]], [10.0, 10.0], panel=3.0)]
+    for a in np.radians([180, 60, -60]):
+        x, y = radius * np.cos(a), radius * np.sin(a)
+        members += [Member([[x, y, -20], [x, y, 15]], [12.5, 12.5], panel=3.0), Member([[0, 0, -16.5], [x, y, -16.5]], [[7.0, 12.5]] * 2, panel=3.0)]
+    s = Solver(Body(members, union=True).vertices, depth=200.0, rho=1025.0, g=9.81)
+    assert s.volume == pytest.approx(20206.3, rel=2e-3)
+    w = 2 * np.pi / np.array([12.56637, 7.391982])
+    r = s.solve(w, [np.pi / 6])
+    np.testing.assert_allclose(np.einsum("wii->wi", r.added_mass) / 1025, added, rtol=0.045)
+    np.testing.assert_allclose(np.einsum("wii->wi", r.damping) / 1025 / w[:, None], damping, rtol=0.16)
+    x = r.excitation[:, 0].conj() / 1025 / 9.81  # WAMIT is for motion exp(+i w t)
+    assert np.all(abs(x - force) < 0.05 * abs(force).clip([[400, 400, 400, 8000, 8000, 20000]]))

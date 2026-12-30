@@ -85,3 +85,49 @@ def test_refused_members():
     m = Member([[0, 0, -10], [0, 0, 5]], [2.0, 2.0])
     with pytest.raises(ValueError, match="moved"):
         m.set(ends=[[0, 0, -10], [0, 0, -1]])
+
+
+def semi(diameter=10.0, spacing=30.0, height=6.0):
+    """A column, another one, and a pontoon whose ends lie inside of both and whose bottom is level with theirs."""
+    return [([[0, 0, -20], [0, 0, 10]], [8.0, 8.0]), ([[spacing, 0, -20], [spacing, 0, 10]], [diameter, diameter]),
+            ([[0, 0, -20 + height / 2], [spacing, 0, -20 + height / 2]], [[height, 5.0]] * 2)]
+
+
+def test_union():
+    """Volume of the union of columns and a pontoon, and nothing left inside."""
+    b = Body([Member(e, s, panel=2.0, lid=True) for e, s in semi()], union=True)
+    s = Solver(b.vertices, lid=b.lid)  # warns if the mesh is not closed
+    c = lambda d, h: np.pi / 4 * d**2 * h
+    # part of the pontoon in a column of radius r: half the disc, cut at a distance of 2.5 on both sides
+    inside = lambda d: 2.5 * np.sqrt(d**2 / 4 - 6.25) + d**2 / 4 * np.arcsin(5 / d)
+    exact = c(8, 20) + c(10, 20) + 6 * (5 * 30 - inside(8.0) - inside(10.0))
+    assert s.volume == pytest.approx(exact, rel=2e-3)
+    assert np.linalg.norm(s.N[~b.lid].sum(0)[:2]) < 1e-9 and abs(s.N[~b.lid].sum(0)[2] + c(8, 1) + c(10, 1)) < 1e-6
+    c = b.vertices[~b.lid].mean(1)
+    assert not np.any((np.hypot(c[:, 0], c[:, 1]) < 3.8) & (c[:, 2] > -19.9))
+    # members that are apart stay as they are
+    apart = [Member(e, s, panel=2.0) for e, s in semi()[:2]]
+    np.testing.assert_array_equal(Body(apart, union=True).vertices.sum(), Body(apart).vertices.sum())
+    # a member that is inside of another one leaves nothing
+    small = Member([[0, 0, -10], [0, 0, -5]], [3.0, 3.0], panel=2.0)
+    assert len(Body([apart[0], small], union=True).vertices) == len(apart[0].vertices)
+
+
+def test_derivatives_of_union():
+    b = Body([Member(e, s, panel=3.0, lid=True) for e, s in semi()], union=True)
+    rng = np.random.default_rng(0)
+    w = rng.normal(size=(2,) + b.vertices.shape)
+    g = b.reverse(w)
+    start = [(m.ends.copy(), m.size.copy()) for m in b.members]
+    change = [(rng.normal(size=e.shape), rng.normal(size=s.shape)) for e, s in start]
+    f = []
+    for h in (-1e-5, 1e-5):
+        for m, (e, s), (de, ds) in zip(b.members, start, change):
+            m.set(e + h * de, s + h * ds)
+        f.append(np.sum(w * b.vertices, (1, 2, 3)))
+    total = sum(np.sum(ge * de, (1, 2)) + np.sum(gs * ds, tuple(range(1, gs.ndim))) for (ge, gs), (de, ds) in zip(g, change))
+    np.testing.assert_allclose(total, (f[1] - f[0]) / 2e-5, rtol=1e-6)
+    count = len(b.vertices)
+    b.members[2].set(size=np.array([[6.0, 9.0]] * 2))  # cut anew
+    assert len(b.vertices) != count
+    assert Solver(b.vertices, lid=b.lid).volume > 0
