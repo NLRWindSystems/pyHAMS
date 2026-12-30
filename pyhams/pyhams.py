@@ -2,7 +2,8 @@ import os
 import os.path as osp
 import numpy as np
 
-import pyhams._hams as hams
+from . import files
+from .solver import Solver
 
 def nemohmesh_to_pnl(nemohMeshPath, writeDir=None):
     '''
@@ -172,7 +173,7 @@ def write_hydrostatic_file(projectDir=None, cog=np.zeros(3), mass=np.zeros((6,6)
 
     f = open(osp.join(projectDir, 'Hydrostatic.in'), 'w')
     f.write(' Center of Gravity:\n ')
-    f.write(f'  {cog[0]:10.15E}  {cog[0]:10.15E}  {cog[0]:10.15E} \n')
+    f.write(f'  {cog[0]:10.15E}  {cog[1]:10.15E}  {cog[2]:10.15E} \n')
     f.write(' Body Mass Matrix:\n')
     for i in range(6):
         for j in range(6):
@@ -213,7 +214,7 @@ def write_control_file(projectDir=None, waterDepth=50.0, incFLim=1, iFType=3, oF
     projectDir: str
         main HAMS project directory - ControlFile.in will be written in ./Input/
     waterDepth : float
-        water depth (m)
+        water depth (m), or inf
     incFLim: int
         include 0 and infinite frequency limits
             0: do not include
@@ -278,7 +279,7 @@ def write_control_file(projectDir=None, waterDepth=50.0, incFLim=1, iFType=3, oF
 
     f = open(osp.join(projectDir, oFileName), 'w')
     f.write('   --------------HAMS Control file---------------\n\n')
-    f.write(f'   Waterdepth  {-waterDepth}D0\n\n')             # note: HAMS expects the depth to be given as negative
+    f.write(f'   Waterdepth  {-1.0 if np.isinf(waterDepth) else float(waterDepth)}D0\n\n')  # a negative number means deep water
     f.write('   #Start Definition of Wave Frequencies\n')
     f.write(f'    0_inf_frequency_limits  {incFLim}\n')
     f.write(f'    Input_frequency_type    {iFType}\n')
@@ -400,10 +401,44 @@ def read_wamit3(pathWamit3, TFlag=0):
     return mod, phase, real, imag, w, headings
 
 def run_hams(projectDir):
-    # change directory to where the HAMS input files are
-    workingDir = os.getcwd()
-    os.chdir(projectDir)
-    # run HAMS
-    hams.hams_full.exec()
-    # change back to working directory
-    os.chdir(workingDir)
+    """
+    Solve the case described by the files in projectDir/Input, and write the results in WAMIT format to projectDir/Output
+
+    Input/WaterplaneMesh.pnl is only needed for the removal of irregular frequencies. Input/Hydrostatic.in is used for
+    the hydrostatic stiffness in Buoy.hst.
+    """
+    inputDir = osp.join(projectDir, "Input")
+    c = files.read_control(osp.join(inputDir, "ControlFile.in"))
+    vertices, xsym, ysym = files.read_mesh(osp.join(inputDir, "HullMesh.pnl"))
+    lid = np.zeros(len(vertices), bool)
+    if c["lid"]:
+        cover, cx, cy = files.read_mesh(osp.join(inputDir, "WaterplaneMesh.pnl"))
+        if len(cover) and (cx, cy) != (xsym, ysym):
+            raise ValueError("HullMesh.pnl and WaterplaneMesh.pnl must have the same planes of symmetry")
+        vertices, lid = np.concatenate([vertices, cover]), np.arange(len(vertices) + len(cover)) >= len(vertices)
+    solver = Solver(vertices, xsym, ysym, lid, c["center"], c["depth"], threads=c["threads"])
+    omega = files.to_omega(c["frequencies"], c["input"], c["depth"], solver.g)
+    if c["limits"]:
+        omega = np.concatenate([[0.0, np.inf], omega])
+        if np.isfinite(c["depth"]):
+            # the added mass in heave grows slowly without limit: take a very long wave instead
+            omega[0] = 0.01 * np.sqrt(solver.g / c["depth"])
+    solution = solver.solve(omega, np.deg2rad(c["headings"]))
+    if c["limits"] and np.isfinite(c["depth"]):
+        solution.omega = np.concatenate([[0.0], omega[1:]])
+    output = osp.join(projectDir, "Output", "Wamit_format")
+    os.makedirs(output, exist_ok=True)
+    files.write_wamit(osp.join(output, "Buoy"), solution, c["output"], c["length"])
+    path = osp.join(inputDir, "Hydrostatic.in")
+    if osp.isfile(path):
+        with open(path) as f:
+            rows = [r for r in (line.split() for line in f) if r]
+        start = next(i for i, r in enumerate(rows) if r[0] == "Hydrostatic") + 1
+        K = np.array([[float(x.upper().replace("D", "E")) for x in r[:6]] for r in rows[start : start + 6]])
+        turn = np.array([0, 0, 0, 1, 1, 1])
+        K = K / (solver.rho * solver.g * c["length"] ** (2 + turn[:, None] + turn))
+        with open(osp.join(output, "Buoy.hst"), "w") as f:
+            for a in range(6):
+                for b in range(6):
+                    f.write("{:6d}{:6d}{:16.6E}\n".format(a + 1, b + 1, K[a, b]))
+    return solution

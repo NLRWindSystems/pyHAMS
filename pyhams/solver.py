@@ -1,0 +1,299 @@
+"""Radiation and diffraction of waves by a fixed or floating body, by the panel method, with derivatives.
+
+The time factor is exp(-i w t) and waves travel in the direction (cos beta, sin beta). For each unit motion j the
+potential phi_j on the wetted surface solves
+
+    (2 pi - D) phi_j = -S (d phi_j / dn),
+
+with the normal n pointing into the water, and matrices S and D of the Green function and its normal derivative. Then
+
+    A + i B / w = -rho integral phi_j n_i dS ,
+    X_i = -i w rho integral (phi_I n_i - phi_i d phi_I / dn) dS ,
+
+where phi_I belongs to a wave of unit amplitude, so that no diffraction problem has to be solved.
+"""
+import os
+import warnings
+
+import numpy as np
+from scipy.linalg import lu_factor, lu_solve
+
+from . import _core
+from .depth import Grid, wave_number
+from .tables import FAR, NEAR, STEP, STEP_C, STEP_D, bessel_table, wave_tables
+
+# odd (1) or even (0) about x = 0 and y = 0: surge, sway, heave, roll, pitch, yaw
+_ODD_X = (1, 0, 0, 0, 1, 1)
+_ODD_Y = (0, 1, 0, 1, 0, 1)
+
+
+class Solution:
+    """Results at each frequency: `added_mass`, `damping` (nw, 6, 6) and `excitation` (nw, headings, 6), complex."""
+
+    def __init__(self, solver, omega, headings):
+        self.solver, self.omega, self.headings = solver, omega, headings
+        self.added_mass = np.zeros((len(omega), 6, 6))
+        self.damping = np.zeros((len(omega), 6, 6))
+        self.excitation = np.zeros((len(omega), len(headings), 6), complex)
+        self._parts = []
+
+    def reverse(self, added_mass=None, damping=None, excitation=None):
+        """Derivatives of J = sum(added_mass * A) + sum(damping * B) + Re sum(conj(excitation) * X).
+
+        The weights have the shapes of the results, with an optional first axis for several functions J at once.
+        Returns those with respect to the vertices, (n, 4, 3), and to the frequencies, (nw,), after the same first axis.
+        """
+        given = [(added_mass, self.added_mass), (damping, self.damping), (excitation, self.excitation)]
+        extra = {np.ndim(w) - r.ndim for w, r in given if w is not None}
+        if len(extra) != 1 or not extra <= {0, 1}:
+            raise ValueError("give at least one set of weights, all with or all without an axis for the functions")
+        single = extra == {0}
+        m = 1 if single else next(len(w) for w, _ in given if w is not None)
+        a, b, x = (np.zeros((m,) + r.shape) if w is None else np.asarray(w).reshape((m,) + r.shape) for w, r in given)
+        dv, dw = self.solver._reverse(self, a, b, np.conj(x))
+        return (dv[0], dw[0]) if single else (dv, dw)
+
+
+class Solver:
+    """Panel method for one body.
+
+    Parameters
+    ----------
+    vertices : array_like (n, 4, 3)
+        corners (m) of the panels below the water, z = 0 at the surface, counterclockwise when seen from the water.
+        A triangle repeats a corner.
+    lid : array_like of bool (n), optional
+        panels that do not belong to the body but cover the water plane inside it.  They remove the irregular frequencies.
+    xsym, ysym : bool
+        the body also has the mirror image of the panels in the plane x = 0, y = 0
+    center : array_like (3)
+        point about which the body turns and moments are taken
+    depth : float
+        of the water (m)
+    rho, g : float
+        density of water (kg/m^3), gravity (m/s^2)
+    threads : int
+        by default the number of processors
+    """
+
+    def __init__(self, vertices, xsym=False, ysym=False, lid=None, center=(0.0, 0.0, 0.0), depth=np.inf, rho=1025.0, g=9.80665, threads=None):
+        self.vertices = np.ascontiguousarray(vertices, float)
+        if self.vertices.ndim != 3 or self.vertices.shape[1:] != (4, 3):
+            raise ValueError("vertices must have the shape (n, 4, 3)")
+        if self.vertices[..., 2].max() > 1e-9:
+            raise ValueError("panels must lie below the water surface")
+        self.lid = np.zeros(len(self.vertices), bool) if lid is None else np.asarray(lid, bool)
+        if self.lid.shape != self.vertices.shape[:1]:
+            raise ValueError("lid must have a value for each panel")
+        if np.any(np.abs(self.vertices[self.lid][..., 2]) > 1e-9):
+            raise ValueError("the lid must lie at z = 0")
+        self.xsym, self.ysym, self.rho, self.g = bool(xsym), bool(ysym), rho, g
+        self.center = np.array(center, float)
+        if (xsym and self.center[0]) or (ysym and self.center[1]):
+            raise ValueError("center must lie in the planes of symmetry")
+        self.depth = float(depth)
+        if -self.vertices[..., 2].min() > self.depth * (1 + 1e-9):
+            raise ValueError("the body reaches below the seabed")
+        self.levels = [0.0] + ([-self.depth] if np.isfinite(self.depth) else [])
+        self.threads = threads or os.cpu_count() or 1
+        self.mesh = _core.Mesh(self.vertices, self.xsym, self.ysym)
+        self.images = [(1, 1)] + [(-1, 1)] * self.xsym
+        if ysym:
+            self.images += [(x, -1) for x, _ in self.images]
+        self.classes = self.mesh.classes
+        self.sign = np.array([[(-1 if x < 0 and self._odd(c)[0] else 1) * (-1 if y < 0 and self._odd(c)[1] else 1) for x, y in self.images]
+                              for c in range(self.classes)])  # [class, image]
+        self.modes = [[j for j in range(6) if self._class(j) == c] for c in range(self.classes)]
+        shapes = self.mesh.shapes()
+        self.c, self.N = shapes[:, 0], shapes[:, 1]
+        self.area = np.linalg.norm(self.N, axis=1)
+        self.body = np.where(self.lid, 0.0, 1.0)[:, None]
+        # each motion along the area vector
+        self.a = self.body * np.concatenate([self.N, np.cross(self.c - self.center, self.N)], 1)
+        # The area vectors of a closed body add up to nothing horizontally.  In a plane of symmetry this cannot be seen.
+        total = np.abs(self.a[:, :2].sum(0)) * [not xsym, not ysym]
+        if np.any(total > 1e-2 * self.area[~self.lid].sum()) or self.volume <= 0:
+            warnings.warn("the mesh is not closed, or its panels are not all counterclockwise when seen from the water", stacklevel=2)
+        self.diagonal = np.where(self.lid, -4 * np.pi, 2 * np.pi)
+        self._rankine = None
+
+    def _class(self, j):
+        return (_ODD_X[j] if self.xsym else 0) + (2 if self.xsym else 1) * (_ODD_Y[j] if self.ysym else 0)
+
+    def _odd(self, c):
+        return (c % 2 if self.xsym else 0), ((c // 2 if self.xsym else c) if self.ysym else 0)
+
+    @property
+    def volume(self):
+        """Displaced volume (m^3)."""
+        return len(self.images) * float(self.c[:, 2] @ self.a[:, 2])
+
+    def _tables(self, K):
+        largest = self.reach * K if np.isfinite(K) else 0.0
+        return (*wave_tables(), bessel_table(largest + 1), [NEAR, FAR, STEP, STEP_D, STEP_C])
+
+    @property
+    def reach(self):
+        """No two points of the body are farther apart horizontally."""
+        return 2 * np.hypot(*np.abs(self.vertices[..., :2]).max((0, 1)))
+
+    def _wave(self, K, weights=None):
+        """The part of S and D that changes with frequency; with weights, its derivatives."""
+        reverse = weights is not None
+        name = ("deep" if np.isinf(self.depth) else "finite") + ("_reverse" if reverse else "")
+        tables = self._tables(K)
+        if np.isfinite(self.depth):
+            grids, numbers = Grid(K, self.depth, self.reach, -self.vertices[..., 2].min()).pack(K, reverse and np.isfinite(K))
+            if reverse and np.isinf(K):
+                grids = [np.concatenate([x, np.zeros(x.shape[:2] + (3,))], -1) for x in grids]
+            tables += (*grids, numbers)
+        return getattr(self.mesh, name)(K, *tables, *(weights or ()), self.threads)
+
+    def _matrices(self, omega):
+        """S and D for each class."""
+        if self._rankine is None:
+            self._rankine = self.mesh.rankine(self.levels, self.threads)
+        signs = self._signs(omega)
+        S, D = (np.tensordot(signs, x, 1) for x in self._rankine)
+        K = omega**2 / self.g
+        if omega != 0 and (np.isfinite(omega) or np.isfinite(self.depth)):
+            Sw, Dw = self._wave(K)
+            S, D = (S + Sw.real, D + Dw.real) if np.isinf(omega) else (S + Sw, D + Dw)
+        # on the lid dG/dn = K G; without waves it is not needed
+        D[:, :, self.lid] = K * S[:, :, self.lid] if np.isfinite(omega) else 0.0
+        return S, D
+
+    def _signs(self, omega):
+        """Of 1/r and of its images in the surface and the seabed."""
+        return np.array([1.0, -1.0 if np.isinf(omega) else 1.0] + [1.0] * (len(self.levels) - 1))
+
+    def _incident(self, K, heading):
+        """The wave i w phi_I / g at all images of the panels, (image, n), and its derivatives divided by itself, (3, n)."""
+        cb, sb = np.cos(heading), np.sin(heading)
+        xy = np.array([x * self.c[:, 0] * cb + y * self.c[:, 1] * sb for x, y in self.images])
+        k = wave_number(K, self.depth) if np.isfinite(self.depth) else K
+        f, t, _, _ = self._profile(K, k)
+        return f * np.exp(1j * k * xy), k * np.array([1j * cb * np.ones_like(t), 1j * sb * np.ones_like(t), t])
+
+    def _profile(self, K, k):
+        """cosh(k (z + h)) / cosh(k h), tanh(k (z + h)), derivative of the logarithm of the first by k at fixed z, and dk/dK."""
+        z, h = self.c[:, 2], self.depth
+        if np.isinf(h):
+            return np.exp(k * z), np.ones_like(z), z, 1.0
+        e, b = np.exp(-2 * k * (z + h)), np.exp(-2 * k * h)
+        t, tb = (1 - e) / (1 + e), (1 - b) / (1 + b)
+        return np.exp(k * z) * (1 + e) / (1 + b), t, (z + h) * t - h * tb, 1 / (tb + k * h * (1 - tb * tb))
+
+    def _project(self, K, heading):
+        """Parts of -i w phi_I, and of its flux through each panel, in each class, (class, n)."""
+        f, k = self._incident(K, heading)
+        flux = f * self.body[:, 0] * np.array([x * k[0] * self.N[:, 0] + y * k[1] * self.N[:, 1] + k[2] * self.N[:, 2] for x, y in self.images])
+        return -self.g * self.sign @ f / self.classes, -self.g * self.sign @ flux / self.classes
+
+    def solve(self, omega, headings=(0.0,)):
+        """Solve for angular frequencies (rad/s), which may include 0 and inf, and wave headings (rad)."""
+        if np.any(np.asarray(omega) == 0) and np.isfinite(self.depth):
+            raise ValueError("in water of finite depth the added mass in heave has no limit at zero frequency; use a small one")
+        omega, headings = np.atleast_1d(np.asarray(omega, float)), np.atleast_1d(np.asarray(headings, float))
+        out = Solution(self, omega, headings)
+        velocity = self.a / self.area[:, None]
+        n, m = len(self.c), self.classes
+        index = np.arange(n)
+        for i, w in enumerate(omega):
+            limit = w == 0 or np.isinf(w)
+            S, D = self._matrices(w)
+            waves = [] if limit else [self._project(w**2 / self.g, b) for b in headings]
+            parts = []
+            for c, modes in enumerate(self.modes):
+                if not modes:
+                    parts.append(None)
+                    continue
+                M = -D[c]
+                M[index, index] += self.diagonal
+                lu = lu_factor(M.T, overwrite_a=True, check_finite=False)  # M.T is in the order of LAPACK
+                phi = lu_solve(lu, -S[c] @ velocity[:, modes], trans=1, check_finite=False)
+                Z = -self.rho * m * self.a[:, modes].T @ phi
+                out.added_mass[i][np.ix_(modes, modes)] = Z.real
+                if not limit:
+                    out.damping[i][np.ix_(modes, modes)] = w * Z.imag
+                for h, (wave, flux) in enumerate(waves):
+                    out.excitation[i, h, modes] = self.rho * m * (wave[c] @ self.a[:, modes] - flux[c] @ phi)
+                parts.append((lu, S[c], phi))
+            out._parts.append(parts)
+        return out
+
+    def _reverse(self, sol, a_bar, b_bar, x_bar):
+        F, n, m = len(a_bar), len(self.c), self.classes
+        velocity = self.a / self.area[:, None]
+        rankine = [np.zeros((F, len(self.levels) + 1, m, n, n)) for _ in range(2)]
+        vertices, d_omega = np.zeros((F, n, 4, 3)), np.zeros((F, len(sol.omega)))
+        va, cb, Nb = np.zeros((F, n, 6)), np.zeros((F, n, 3)), np.zeros((F, n, 3))  # adjoints of velocity * area, c and N
+        vb = np.zeros((F, n, 6))
+        for i, w in enumerate(sol.omega):
+            limit = w == 0 or np.isinf(w)
+            K = w**2 / self.g
+            waves = [] if limit else [self._project(K, b) for b in sol.headings]
+            W = a_bar[:, i] - (0 if limit else 1j * w * b_bar[:, i])
+            wS, wD = (np.zeros((F, m, n, n), float if limit else complex) for _ in range(2))
+            for c, modes in enumerate(self.modes):
+                if not modes:
+                    continue
+                lu, S, phi = sol._parts[i][c]
+                w_c = W[np.ix_(range(F), modes, modes)]  # (F, force, motion)
+                if not limit:
+                    Z = -self.rho * m * self.a[:, modes].T @ phi
+                    d_omega[:, i] += np.sum(b_bar[:, i][np.ix_(range(F), modes, modes)] * Z.imag, (1, 2))
+                va[:, :, modes] += np.real(-self.rho * m * np.einsum("nj,fij->fni", phi, w_c))
+                psi = -self.rho * m * np.einsum("ni,fij->fnj", self.a[:, modes], w_c)
+                for h, (wave, flux) in enumerate(waves):
+                    wx = x_bar[:, i, h][:, modes]
+                    psi = psi - self.rho * m * flux[c][:, None] * wx[:, None, :]
+                    va[:, :, modes] += np.real(self.rho * m * wave[c][:, None] * wx[:, None, :])
+                    self._incident_reverse(K, sol.headings[h], c, self.rho * m * wx @ self.a[:, modes].T, -self.rho * m * wx @ (self.body * phi).T,
+                                           cb, Nb, d_omega[:, i], 2 * w / self.g)
+                k = len(modes)
+                lam = lu_solve(lu, np.moveaxis(psi, 0, 1).reshape(n, F * k), check_finite=False).reshape(n, F, k)
+                for f in range(F):
+                    wS[f, c] = -lam[:, f] @ velocity[:, modes].T
+                    wD[f, c] = lam[:, f] @ phi.T
+                    # the columns of the lid are K S
+                    lid = wD[f, c][:, self.lid]
+                    wD[f, c][:, self.lid] = 0
+                    if not limit:
+                        wS[f, c][:, self.lid] += K * lid
+                        d_omega[f, i] += 2 * w / self.g * np.sum(lid * S[:, self.lid]).real
+                    vb[f][:, modes] -= np.real(S.T @ lam[:, f])
+            for total, x in zip(rankine, (wS, wD)):
+                total += self._signs(w)[:, None, None, None] * x.real[:, None]
+            if not limit or (np.isinf(w) and np.isfinite(self.depth)):
+                dv, dK = self._wave(K, (wS.astype(complex), wD.astype(complex)))
+                vertices += dv
+                if not limit:
+                    d_omega[:, i] += dK * 2 * w / self.g
+        vertices += self.mesh.rankine_reverse(self.levels, *rankine, self.threads)
+        # velocity = a / area, a = (N, (c - center) x N)
+        va += vb / self.area[:, None]
+        va *= self.body
+        Nb -= np.einsum("fnj,nj->fn", vb, velocity)[..., None] * (self.N / self.area[:, None] ** 2)
+        Nb += va[:, :, :3] + np.cross(va[:, :, 3:], self.c - self.center)
+        cb += np.cross(self.N, va[:, :, 3:])
+        return vertices + self.mesh.shapes_reverse(np.stack([cb, Nb], 2)), d_omega
+
+    def _incident_reverse(self, K, heading, c, wave_bar, flux_bar, cb, Nb, d_omega, dK):
+        """Add the adjoints for weights (function, n) of the two results of _project."""
+        f, q = self._incident(K, heading)
+        k = wave_number(K, self.depth) if np.isfinite(self.depth) else K
+        _, t, slope, dk_dK = self._profile(K, k)
+        d = np.array([np.cos(heading), np.sin(heading)])
+        cross = np.zeros_like(t) if np.isinf(self.depth) else 1 - t * t  # derivative of tanh(k (z + h)) by its argument
+        for (sx, sy), s, e in zip(self.images, self.sign[c], f):
+            e = -self.g * s / self.classes * e
+            q_im = np.stack([sx * q[0], sy * q[1], q[2]], -1)  # (n, 3)
+            flow = np.sum(self.N * q_im, 1)
+            total = (wave_bar + flux_bar * flow) * e
+            cb += np.real(total[..., None] * q_im)
+            cb[..., 2] += np.real(flux_bar * e * self.N[:, 2] * k * k * cross)
+            Nb += np.real((flux_bar * e)[..., None] * q_im)
+            along = 1j * (sx * self.c[:, 0] * d[0] + sy * self.c[:, 1] * d[1])
+            bend = self.N[:, 2] * k * cross * (self.c[:, 2] + (0.0 if np.isinf(self.depth) else self.depth))
+            d_omega += dK * dk_dK * np.real(np.sum(total * (slope + along) + flux_bar * e * (flow / k + bend), -1))

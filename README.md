@@ -1,47 +1,59 @@
 # pyHAMS
 
-This is a python wrapper for [HAMS](https://github.com/YingyiLiu/HAMS), a boundary element method for hydrodynamic analysis of submerged structures. 
+Radiation and diffraction of water waves by floating and fixed bodies with the panel method, for use by
+[RAFT](https://github.com/NLRWindSystems/RAFT), [WEIS](https://github.com/WISDEM/WEIS) and
+[RAWT](https://github.com/gbarter/RAWT).
 
-There is cylinder test case that demonstrates usage and outputs in ``test/test_cylinder.py``.
+Version 2 is a new implementation in C++ and Python. Version 1 wrapped the Fortran code
+[HAMS](https://github.com/YingyiLiu/HAMS). New in version 2:
 
-## Prerequisites
+- exact derivatives of added mass, damping and excitation with respect to the mesh and the frequency
+- no Fortran compiler and no LAPACK library needed; it installs from source with any C++17 compiler
+- planes of symmetry that reduce the size of the problem
+- the water depth is respected (see below)
 
-pyHAMS requires a Fortran compiler and OpenBLAS / MKL / LAPACK.  We strongly recommend the [Miniforge](https://github.com/conda-forge/miniforge?tab=readme-ov-file#miniforge3) distribution of `conda` to satisfy package dependencies, as the traditional Anaconda distribution can be slow and struggle with mapping out dependencies.
+## Use
 
-## Install (as a library)
+```python
+import numpy as np
+from pyhams import Solver
 
-To install pyHAMS as a library that can be used by WEIS or RAFT in the backend, conda is your best option:
-	
-    $ conda install pyHAMS
+# panels: (n, 4, 3), corners counterclockwise seen from the water; here one quarter of the body
+solver = Solver(panels, xsym=True, ysym=True, depth=200.0)
+result = solver.solve(omega=np.linspace(0.1, 2.0, 20), headings=[0.0])
+result.added_mass, result.damping   # (20, 6, 6)
+result.excitation                   # (20, 1, 6), complex, for motion exp(-i w t)
 
+# derivatives of any function of the results, here of the added mass in surge at the first frequency
+weights = np.zeros((20, 6, 6)); weights[0, 0, 0] = 1
+d_panels, d_omega = result.reverse(added_mass=weights)
+```
 
-## Install (from source)
+Panels of a lid on the water plane inside the body, marked with `lid`, remove the irregular frequencies.
 
-If you would like to build the project locally from source for easier access to the underlying methods and tests, we still recommend using `conda` to satisfy dependencies.
+The functions of version 1 that work with the files of HAMS are still in `pyhams.pyhams` (`create_hams_dirs`,
+`write_control_file`, `write_hydrostatic_file`, `run_hams`, `read_wamit1`, `read_wamit3`), so RAFT works without changes.
+Only the files in WAMIT format are written, without pressures and motions (`.4`, `.6p`).
 
-    $ git clone https://github.com/WISDEM/pyHAMS.git
-    $ cd pyHAMS
-    $ conda env create --name pyhams-env -f environment.yml
-    $ conda activate pyhams-env
-    $ conda install -y compilers                       # (Mac/Linux without other compilers)
-    $ conda install -y m2w64-toolchain libpython       # (Windows only)
-    $ pip install .
+## Water depth in version 1
 
-If developer/editable mode, replace the final step with:
+`write_control_file` of version 1 wrote the depth as a negative number, which HAMS takes for infinitely deep water. All
+its results are therefore for deep water, whatever `waterDepth` was given. The difference is large when the depth is less than
+about a third of the wavelength. For the cylinder in `test/`, with a radius of 1 m in 10 m of water, the force in surge at
+0.5 rad/s was half of the correct one.
 
-    $ pip install --no-build-isolation -e .
+## Theory
 
-The `--no-build-isolation` option is important per [Meson guidelines](https://meson-python.readthedocs.io/en/latest/how-to-guides/editable-installs.html).  Note that this package uses `mesonpy` for an installation backend, so there is no `setup.py` file.
+Constant potential on each panel, direct (Green's third identity) formulation. Integrals of 1/r and its derivative are
+exact on nearby panels. The free-surface part of the Green function is interpolated from tables that are computed at
+first use, for deep water in the two variables on which it depends (`pyhams/tables.py`), for finite depth at each frequency
+(`pyhams/depth.py`). Excitation follows from the Haskind relation. The lid is that of Lee, Newman and Zhu (1996).
 
+## Install and test
 
-## Unit Tests
-
-    $ pytest test
-
-For software issues please use <https://github.com/WISDEM/pyHAMS/issues>.  For theory related questions and comments please use the [HAMS issues page](https://github.com/YingyiLiu/HAMS/issues).
-
+    pip install .
+    pip install pytest && pytest
 
 ## License
 
-pyHAMS uses the Apache License v2.0
-
+Apache License 2.0

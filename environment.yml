@@ -1,14 +1,16 @@
+# Development and test environment:  conda env create -f environment.yml
+name: pyhams
 channels:
   - conda-forge
-  - defaults
-
 dependencies:
-  - cmake
-  - meson
-  - meson-python
-  - ninja
-  - numpy
-  - pip
-  - pkg-config
   - python
-  - setuptools
+  - pip
+  # build
+  - cxx-compiler
+  - meson-python >=0.17
+  - nanobind >=2.4
+  # run
+  - numpy
+  - scipy
+  # test
+  - pytest
