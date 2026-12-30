@@ -64,6 +64,37 @@ def test_lid_removes_irregular_frequency():
     np.testing.assert_allclose(a.added_mass, b.added_mass, atol=1e-3)
 
 
+@pytest.mark.parametrize("depth", [np.inf, 2.0])
+def test_waves_far_away(depth):
+    """The waves that leave the body carry the energy that the incident wave loses, and that of the damping."""
+    w, headings, n = np.array([0.6, 1.1]), np.array([0.0, 0.7]), 48
+    far = 2 * np.pi * np.arange(n) / n
+    s = Solver(hemisphere(12, 12) * [1.5, 0.8, 1.2], True, True, depth=depth, **UNIT).solve(w, headings, np.append(far, headings))
+    ahead = s.scattering[:, [0, 1], [n, n + 1]]
+    np.testing.assert_allclose(-ahead.real, np.mean(abs(s.scattering[..., :n]) ** 2, -1), rtol=0.01)
+    k, flux = np.array([s.solver._momentum(x) for x in w]).T
+    power = (8 * flux * w / k**2)[:, None, None] * np.einsum("wti,wtj->wij", s.radiation[:, :n].conj(), s.radiation[:, :n]) / n
+    loss = w[:, None, None] ** 2 * s.damping
+    size = np.sqrt(np.einsum("wii->wi", loss))
+    assert np.all(abs(power - loss) < 0.01 * size[:, :, None] * size[:, None, :] + 1e-9)
+
+
+@pytest.mark.parametrize("depth", [np.inf, 2.0])
+def test_drift(depth):
+    w, headings, n = np.array([0.5, 1.0, 1.4]), np.array([0.0, 0.7]), 32
+    far = 2 * np.pi * np.arange(n) / n
+    make = lambda v, *sym: Solver(v, *sym, depth=depth, **UNIT).solve(w, headings, far)
+    a, b = make(hemisphere(5, 16, True)), make(hemisphere(5, 4), True, True)
+    np.testing.assert_allclose(a.scattering, b.scattering, atol=1e-9)
+    np.testing.assert_allclose(a.radiation, b.radiation, atol=1e-9)
+    d = a.drift()
+    assert np.all(np.diff(d[:, 0, 0]) > 0) and d[0, 0, 0] > 0
+    np.testing.assert_allclose(d[:, 0, 1], 0, atol=1e-9)
+    np.testing.assert_allclose(d[:, 1], np.linalg.norm(d[:, 1], axis=1)[:, None] * [np.cos(0.7), np.sin(0.7)], rtol=0.01)  # round body
+    with pytest.raises(ValueError, match="evenly"):
+        Solver(hemisphere(3, 3), True, True, **UNIT).solve(1.0, 0.0, [0.0, 1.0, 2.0]).drift()
+
+
 @pytest.mark.parametrize("depth", [np.inf, 6.0])
 @pytest.mark.parametrize("case", ["quarter", "whole", "lid"])
 def test_derivatives(case, depth):
@@ -76,27 +107,30 @@ def test_derivatives(case, depth):
     else:
         (v, lid), x, y, center = cylinder(3), True, True, (0, 0, 0.2)
     w = np.array([0.4, 1.3, np.inf] + ([0.0] if np.isinf(depth) else []))
+    far = [0.3, 2.0, 4.5]
     make = lambda v: Solver(v, x, y, lid, center, depth, **UNIT)
     solver = make(v)
-    r = solver.solve(w, [0.0, 0.6])
+    r = solver.solve(w, [0.0, 0.6], far)
     waves = (np.isfinite(w) & (w > 0))[:, None, None]
     F = 2
+    c = lambda shape: (rng.normal(size=(F,) + shape) + 1j * rng.normal(size=(F,) + shape)) * waves
     a = rng.normal(size=(F,) + r.added_mass.shape)
     b = rng.normal(size=a.shape) * waves
-    e = (rng.normal(size=(F,) + r.excitation.shape) + 1j * rng.normal(size=(F,) + r.excitation.shape)) * waves
-    J = lambda r: np.array([np.sum(a[i] * r.added_mass) + np.sum(b[i] * r.damping) + np.sum(e[i].conj() * r.excitation).real for i in range(F)])
-    dv, dw = r.reverse(a, b, e)
-    first = r.reverse(a[0], b[0], e[0])
+    e, s, q = c(r.excitation.shape), c(r.scattering.shape), c(r.radiation.shape)
+    J = lambda r: np.array([np.sum(a[i] * r.added_mass) + np.sum(b[i] * r.damping) 
+                            + sum(np.sum(u[i].conj() * v).real for u, v in ((e, r.excitation), (s, r.scattering), (q, r.radiation))) for i in range(F)])
+    dv, dw = r.reverse(a, b, e, s, q)
+    first = r.reverse(a[0], b[0], e[0], s[0], q[0])
     np.testing.assert_allclose(first[0], dv[0], atol=1e-12)
     d = v * 0.3 * np.sin(v @ rng.normal(size=(3, 3)))  # keeps the surface and the planes of symmetry
     # the steps are small, because the rule of integration changes with the distance between panels
     h = 1e-4
-    g = [J(make(v + s * h * d).solve(w, [0.0, 0.6])) for s in (-2, -1, 1, 2)]
+    g = [J(make(v + z * h * d).solve(w, [0.0, 0.6], far)) for z in (-2, -1, 1, 2)]
     fd = (8 * (g[2] - g[1]) - (g[3] - g[0])) / (12 * h)
     np.testing.assert_allclose(np.sum(dv * d, (1, 2, 3)), fd, rtol=1e-5, atol=1e-5)
     h = 2e-4
     for i in (0, 1):
-        g = [J(solver.solve(w + s * h * (np.arange(len(w)) == i), [0.0, 0.6])) for s in (-2, -1, 1, 2)]
+        g = [J(solver.solve(w + z * h * (np.arange(len(w)) == i), [0.0, 0.6], far)) for z in (-2, -1, 1, 2)]
         np.testing.assert_allclose(dw[:, i], (8 * (g[2] - g[1]) - (g[3] - g[0])) / (12 * h), rtol=1e-5, atol=1e-5)
 
 

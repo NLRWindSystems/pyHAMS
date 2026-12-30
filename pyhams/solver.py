@@ -11,6 +11,9 @@ with the normal n pointing into the water, and matrices S and D of the Green fun
     X_i = -i w rho integral (phi_I n_i - phi_i d phi_I / dn) dS ,
 
 where phi_I belongs to a wave of unit amplitude, so that no diffraction problem has to be solved.
+
+Far away, waves that leave the body in the direction theta have the amplitude sqrt(2 / (pi k r)) |s(theta)| for an incident wave of 1 m. Their
+`Solution.scattering` and `Solution.radiation` give the mean drift force, see `Solution.drift`.
 """
 import os
 import warnings
@@ -28,29 +31,56 @@ _ODD_Y = (0, 1, 0, 1, 0, 1)
 
 
 class Solution:
-    """Results at each frequency: `added_mass`, `damping` (nw, 6, 6) and `excitation` (nw, headings, 6), complex."""
+    """Results at each frequency: `added_mass`, `damping` (nw, 6, 6) and `excitation` (nw, headings, 6), complex.
 
-    def __init__(self, solver, omega, headings):
-        self.solver, self.omega, self.headings = solver, omega, headings
+    If the directions `far` (rad) are given to `Solver.solve`, also the waves that leave the body, as s in sqrt(2 / (pi k r)) exp(i (k r - pi / 4)) s
+    times the potential of the incident wave at the origin: `scattering` (nw, headings, far) by the fixed body, and `radiation` (nw, far, 6) for motions of 1 m or rad.
+    """
+
+    def __init__(self, solver, omega, headings, far=()):
+        self.solver, self.omega, self.headings, self.far = solver, omega, headings, np.asarray(far, float)
+        self.scattering = np.zeros((len(omega), len(headings), len(self.far)), complex)
+        self.radiation = np.zeros((len(omega), len(self.far), 6), complex)
         self.added_mass = np.zeros((len(omega), 6, 6))
         self.damping = np.zeros((len(omega), 6, 6))
         self.excitation = np.zeros((len(omega), len(headings), 6), complex)
         self._parts = []
 
-    def reverse(self, added_mass=None, damping=None, excitation=None):
-        """Derivatives of J = sum(added_mass * A) + sum(damping * B) + Re sum(conj(excitation) * X).
+    def drift(self, motions=None):
+        """Mean horizontal force (nw, headings, 2) in regular waves of 1 m amplitude, by the balance of momentum far from the body.
+
+        motions: (nw, headings, 6), complex, of the body for these waves; by default it is fixed.  The directions `far` must be distributed evenly
+        over the circle.
+        """
+        if len(self.far) < 3 or not np.allclose(np.diff(self.far), 2 * np.pi / len(self.far)):
+            raise ValueError("the drift needs evenly distributed directions far")
+        s = self.scattering if motions is None else self.scattering + np.einsum("wtj,whj->wht", self.radiation, motions)
+        towards = np.stack((np.cos(self.far), np.sin(self.far)), 1)
+        # the direction of the incident wave, by Fourier interpolation
+        n = len(self.far)
+        orders = np.arange(-((n - 1) // 2), (n - 1) // 2 + 1)
+        at = np.exp(1j * orders * (self.headings[:, None, None] - self.far[:, None])).sum(-1) / n
+        ahead = np.einsum("wht,ht->wh", s, at)
+        k, factor = np.array([self.solver._momentum(w) for w in self.omega]).T
+        out = -4 * ahead.real[..., None] * np.stack((np.cos(self.headings), np.sin(self.headings)), 1)
+        out = out - 4 / n * (abs(s) ** 2) @ towards
+        return out * (factor / k)[:, None, None]
+
+    def reverse(self, added_mass=None, damping=None, excitation=None, scattering=None, radiation=None):
+        """Derivatives of J = sum(added_mass * A) + sum(damping * B) + Re sum(conj(excitation) * X), and in the same way for scattering and radiation.
 
         The weights have the shapes of the results, with an optional first axis for several functions J at once.
         Returns those with respect to the vertices, (n, 4, 3), and to the frequencies, (nw,), after the same first axis.
         """
-        given = [(added_mass, self.added_mass), (damping, self.damping), (excitation, self.excitation)]
+        given = [(added_mass, self.added_mass), (damping, self.damping), (excitation, self.excitation),
+                 (scattering, self.scattering), (radiation, self.radiation)]
         extra = {np.ndim(w) - r.ndim for w, r in given if w is not None}
         if len(extra) != 1 or not extra <= {0, 1}:
             raise ValueError("give at least one set of weights, all with or all without an axis for the functions")
         single = extra == {0}
         m = 1 if single else next(len(w) for w, _ in given if w is not None)
-        a, b, x = (np.zeros((m,) + r.shape) if w is None else np.asarray(w).reshape((m,) + r.shape) for w, r in given)
-        dv, dw = self.solver._reverse(self, a, b, np.conj(x))
+        a, b, x, s, r = (np.zeros((m,) + r.shape) if w is None else np.asarray(w).reshape((m,) + r.shape) for w, r in given)
+        dv, dw = self.solver._reverse(self, a, b, np.conj(x), np.conj(s), np.conj(r))
         return (dv[0], dw[0]) if single else (dv, dw)
 
 
@@ -190,12 +220,24 @@ class Solver:
         flux = f * self.body[:, 0] * np.array([x * k[0] * self.N[:, 0] + y * k[1] * self.N[:, 1] + k[2] * self.N[:, 2] for x, y in self.images])
         return -self.g * self.sign @ f / self.classes, -self.g * self.sign @ flux / self.classes
 
-    def solve(self, omega, headings=(0.0,)):
-        """Solve for angular frequencies (rad/s), which may include 0 and inf, and wave headings (rad)."""
+    def _momentum(self, w):
+        """Wave number, and mean flux of momentum of a wave of 1 m amplitude, per width: density * g / 2 * group velocity / phase velocity."""
+        k = wave_number(w**2 / self.g, self.depth) if np.isfinite(self.depth) else w**2 / self.g
+        ratio = 0.5 if np.isinf(self.depth) else 0.5 + 2 * k * self.depth * np.exp(-2 * k * self.depth) / -np.expm1(-4 * k * self.depth)
+        return k, 0.5 * self.rho * self.g * ratio
+
+    def _far(self, w):
+        """Factor of the scattering, for that of the radiation it is times w^2 / rho."""
+        k, flux = self._momentum(w)
+        group = 2 * flux / (self.rho * self.g)
+        return 1j * k / (4 * self.g**2 * group * (np.tanh(k * self.depth) if np.isfinite(self.depth) else 1.0))
+
+    def solve(self, omega, headings=(0.0,), far=()):
+        """Solve for angular frequencies (rad/s), which may include 0 and inf, and wave headings (rad).  far: directions (rad) for the waves that leave the body."""
         if np.any(np.asarray(omega) == 0) and np.isfinite(self.depth):
             raise ValueError("in water of finite depth the added mass in heave has no limit at zero frequency; use a small one")
         omega, headings = np.atleast_1d(np.asarray(omega, float)), np.atleast_1d(np.asarray(headings, float))
-        out = Solution(self, omega, headings)
+        out = Solution(self, omega, headings, far)
         velocity = self.a / self.area[:, None]
         n, m = len(self.c), self.classes
         index = np.arange(n)
@@ -203,9 +245,11 @@ class Solver:
             limit = w == 0 or np.isinf(w)
             S, D = self._matrices(w)
             waves = [] if limit else [self._project(w**2 / self.g, b) for b in headings]
+            leaving = [] if limit else [self._project(w**2 / self.g, b + np.pi) for b in out.far]
+            factor = self._far(w) if len(leaving) else 0.0
             parts = []
             for c, modes in enumerate(self.modes):
-                if not modes:
+                if not modes and not leaving:
                     parts.append(None)
                     continue
                 M = -D[c]
@@ -218,27 +262,42 @@ class Solver:
                     out.damping[i][np.ix_(modes, modes)] = w * Z.imag
                 for h, (wave, flux) in enumerate(waves):
                     out.excitation[i, h, modes] = self.rho * m * (wave[c] @ self.a[:, modes] - flux[c] @ phi)
-                parts.append((lu, S[c], phi))
+                scattered = None
+                if leaving:
+                    inflow = np.reshape([flux[c] for _, flux in waves], (-1, n)).T / self.area[:, None]
+                    scattered = lu_solve(lu, S[c] @ inflow, trans=1, check_finite=False)
+                    for t, (wave, flux) in enumerate(leaving):
+                        out.radiation[i, t, modes] = factor * w**2 * m * (wave[c] @ self.a[:, modes] - flux[c] @ phi)
+                        out.scattering[i, :, t] += factor * m * (flux[c] @ scattered + wave[c] @ (inflow * self.area[:, None]))
+                parts.append((lu, S[c], phi, scattered))
             out._parts.append(parts)
         return out
 
-    def _reverse(self, sol, a_bar, b_bar, x_bar):
+    def _reverse(self, sol, a_bar, b_bar, x_bar, s_bar, r_bar):
         F, n, m = len(a_bar), len(self.c), self.classes
         velocity = self.a / self.area[:, None]
         rankine = [np.zeros((F, len(self.levels) + 1, m, n, n)) for _ in range(2)]
         vertices, d_omega = np.zeros((F, n, 4, 3)), np.zeros((F, len(sol.omega)))
         va, cb, Nb = np.zeros((F, n, 6)), np.zeros((F, n, 3)), np.zeros((F, n, 3))  # adjoints of velocity * area, c and N
         vb = np.zeros((F, n, 6))
+        area_bar = np.zeros((F, n))
         for i, w in enumerate(sol.omega):
             limit = w == 0 or np.isinf(w)
             K = w**2 / self.g
             waves = [] if limit else [self._project(K, b) for b in sol.headings]
+            far = not limit and len(sol.far) > 0 and (np.any(s_bar) or np.any(r_bar))
+            leaving = [self._project(K, b + np.pi) for b in sol.far] if far else []
+            if far:
+                factor = self._far(w)
+                step = 1e-5 * w
+                slope = (self._far(w + step) - self._far(w - step)) / (2 * step * factor)
+                d_omega[:, i] += np.real(np.sum(s_bar[:, i] * sol.scattering[i], (1, 2)) * slope + np.sum(r_bar[:, i] * sol.radiation[i], (1, 2)) * (slope + 2 / w))
             W = a_bar[:, i] - (0 if limit else 1j * w * b_bar[:, i])
             wS, wD = (np.zeros((F, m, n, n), float if limit else complex) for _ in range(2))
             for c, modes in enumerate(self.modes):
-                if not modes:
+                if not modes and not far:
                     continue
-                lu, S, phi = sol._parts[i][c]
+                lu, S, phi, scattered = sol._parts[i][c]
                 w_c = W[np.ix_(range(F), modes, modes)]  # (F, force, motion)
                 if not limit:
                     Z = -self.rho * m * self.a[:, modes].T @ phi
@@ -251,18 +310,41 @@ class Solver:
                     va[:, :, modes] += np.real(self.rho * m * wave[c][:, None] * wx[:, None, :])
                     self._incident_reverse(K, sol.headings[h], c, self.rho * m * wx @ self.a[:, modes].T, -self.rho * m * wx @ (self.body * phi).T,
                                            cb, Nb, d_omega[:, i], 2 * w / self.g)
-                k = len(modes)
+                motion, potential = velocity[:, modes], phi
+                if far:
+                    # radiated waves are like the excitation, and the scattered ones need the potential of the diffraction
+                    inflow = np.reshape([flux[c] for _, flux in waves], (-1, n)).T / self.area[:, None]
+                    given = np.zeros((F, n, len(waves)), complex)
+                    more = np.zeros((F, n, len(waves)), complex)
+                    for t, (wave, flux) in enumerate(leaving):
+                        wr, ws = factor * w**2 * m * r_bar[:, i, t][:, modes], factor * m * s_bar[:, i, :, t]
+                        psi = psi - flux[c][:, None] * wr[:, None, :]
+                        va[:, :, modes] += np.real(wave[c][:, None] * wr[:, None, :])
+                        given += flux[c][:, None] * ws[:, None, :]
+                        more += wave[c][:, None] * ws[:, None, :]
+                        self._incident_reverse(K, sol.far[t] + np.pi, c, wr @ self.a[:, modes].T + ws @ (inflow * self.area[:, None]).T,
+                                               -wr @ (self.body * phi).T + ws @ (self.body * scattered).T, cb, Nb, d_omega[:, i], 2 * w / self.g)
+                    psi = np.concatenate((psi, given), 2)
+                    motion, potential = np.concatenate((motion, -inflow), 1), np.concatenate((phi, scattered), 1)
+                k = psi.shape[2]
                 lam = lu_solve(lu, np.moveaxis(psi, 0, 1).reshape(n, F * k), check_finite=False).reshape(n, F, k)
                 for f in range(F):
-                    wS[f, c] = -lam[:, f] @ velocity[:, modes].T
-                    wD[f, c] = lam[:, f] @ phi.T
+                    wS[f, c] = -lam[:, f] @ motion.T
+                    wD[f, c] = lam[:, f] @ potential.T
                     # the columns of the lid are K S
                     lid = wD[f, c][:, self.lid]
                     wD[f, c][:, self.lid] = 0
                     if not limit:
                         wS[f, c][:, self.lid] += K * lid
                         d_omega[f, i] += 2 * w / self.g * np.sum(lid * S[:, self.lid]).real
-                    vb[f][:, modes] -= np.real(S.T @ lam[:, f])
+                    back = S.T @ lam[:, f]
+                    vb[f][:, modes] -= np.real(back[:, :len(modes)])
+                    if far:  # the inflow is the flux of the wave over the area
+                        x = self.body * back[:, len(modes):] / self.area[:, None]
+                        area_bar[f] -= np.real(np.sum(x * inflow, 1))
+                        x += self.body * more[f]
+                        for h, b in enumerate(sol.headings):
+                            self._incident_reverse(K, b, c, np.zeros((1, n)), x[None, :, h], cb[f:f + 1], Nb[f:f + 1], d_omega[f:f + 1, i], 2 * w / self.g)
             for total, x in zip(rankine, (wS, wD)):
                 total += self._signs(w)[:, None, None, None] * x.real[:, None]
             if not limit or (np.isinf(w) and np.isfinite(self.depth)):
@@ -272,6 +354,7 @@ class Solver:
                     d_omega[:, i] += dK * 2 * w / self.g
         vertices += self.mesh.rankine_reverse(self.levels, *rankine, self.threads)
         # velocity = a / area, a = (N, (c - center) x N)
+        Nb += area_bar[..., None] * self.N / self.area[:, None]
         va += vb / self.area[:, None]
         va *= self.body
         Nb -= np.einsum("fnj,nj->fn", vb, velocity)[..., None] * (self.N / self.area[:, None] ** 2)
