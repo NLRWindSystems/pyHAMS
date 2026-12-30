@@ -18,5 +18,5 @@ nb_lib = static_library('nanobind', nb_src / 'nb_combined.cpp', include_director
 
 py.extension_module('_core', 'src/bindings.cpp', link_with: nb_lib, dependencies: [py.dependency(), threads],
   include_directories: nb_inc, cpp_args: big, subdir: 'pyhams', install: true)
-py.install_sources('pyhams/__init__.py', 'pyhams/depth.py', 'pyhams/files.py', 'pyhams/pyhams.py', 'pyhams/solver.py',
+py.install_sources('pyhams/__init__.py', 'pyhams/depth.py', 'pyhams/files.py', 'pyhams/mesh.py', 'pyhams/pyhams.py', 'pyhams/solver.py',
   'pyhams/tables.py', subdir: 'pyhams')

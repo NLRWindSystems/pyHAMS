@@ -29,6 +29,22 @@ weights = np.zeros((20, 6, 6)); weights[0, 0, 0] = 1
 d_panels, d_omega = result.reverse(added_mass=weights)
 ```
 
+`Member` and `Body` make the panels of straight circular and rectangular members, and carry the derivatives on to the design:
+
+```python
+from pyhams import Body, Member
+
+column = Member(ends=[[0, 0, -20], [0, 0, 15]], size=[10.0, 10.0], panel=2.0)       # diameters
+pontoon = Member(ends=[[5, 0, -16.5], [45.5, 0, -16.5]], size=[[7.0, 12.5]] * 2)    # height and width
+body = Body([column, pontoon])
+result = Solver(body.vertices, depth=200.0).solve(omega)
+d_panels, _ = result.reverse(added_mass=weights)
+for d_ends, d_size in body.reverse(d_panels):
+    ...
+```
+
+Members are closed at both ends and meshed one by one. Where they join, the covered part of the surface is not removed.
+
 Panels of a lid on the water plane inside the body, marked with `lid`, remove the irregular frequencies.
 
 The functions of version 1 that work with the files of HAMS are still in `pyhams.pyhams` (`create_hams_dirs`,
